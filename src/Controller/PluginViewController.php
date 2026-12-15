@@ -537,7 +537,19 @@ class PluginViewController extends \MelisCore\Controller\PluginViewController
         if ($key === 'meliscms_page' && $idPageParam !== '' && $idPageParam !== null) {
             $zoneId = $idPageParam . '_' . $zoneId;
         }
-        $page   = $this->buildToolPage($html, $jsCallBacks, $assets, $zoneId, $key);
+        // How to open ONE record of this tool, for a deep link /[section]/[tool]/<id> of the React shell
+        // (it opened the list and dropped the id, Mantis #0011237). Tool-creator tools: the list is
+        // "<m>_tool" and a record opens in the "<m>_properties_tool" tab — the same tabOpen() call as
+        // the list's edit button (melis-tool-creator template/Asset/tab-edit-btn).
+        $openRecord = null;
+        if (preg_match('/^(.+)_tool$/', $key, $toolMatch) && !empty($melisKeys[$toolMatch[1] . '_properties_tool'])) {
+            $openRecord = [
+                'target' => $toolMatch[1] . '_properties_tool',
+                'parent' => $zoneId,
+                'title'  => (string) $this->getServiceManager()->get('translator')->translate('tr_' . $toolMatch[1] . '_title'),
+            ];
+        }
+        $page   = $this->buildToolPage($html, $jsCallBacks, $assets, $zoneId, $key, $openRecord);
 
         $response = $this->getResponse();
         $response->setContent($page);
@@ -590,11 +602,12 @@ class PluginViewController extends \MelisCore\Controller\PluginViewController
      * blocks at the bottom of <body> — after the tool HTML — so the DOM exists
      * when they run.
      */
-    private function buildToolPage(string $html, array $jsCallbacks, array $assets, string $zoneId = '', string $melisKey = ''): string
+    private function buildToolPage(string $html, array $jsCallbacks, array $assets, string $zoneId = '', string $melisKey = '', ?array $openRecord = null): string
     {
         $zoneId    = $zoneId !== '' ? $zoneId : 'melis-zone-root-pane';
         $zoneIdJs  = json_encode($zoneId);
         $melisKeyJs = json_encode($melisKey);
+        $openRecordJs = json_encode($openRecord, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
         $melisKeyAttr = htmlspecialchars($melisKey, ENT_QUOTES);
         $zoneIdAttr   = htmlspecialchars($zoneId, ENT_QUOTES);
 
@@ -713,6 +726,8 @@ class PluginViewController extends \MelisCore\Controller\PluginViewController
 
         // TinyMCE configs, resolved server-side and inlined (see the <script> block below).
         $tinyMceConfigsJs = $this->tinyMceConfigsScript();
+        // DataTables texts, same reason (async fetch lost the race against the tool's table init)
+        $dataTableLanguageJs = $this->dataTableTranslationsScript();
 
         // Platform JS (bundle.js/jQuery + core extras) — in <head> so inline scripts inside the
         // tool HTML have jQuery & the platform globals at parse time.
@@ -931,6 +946,7 @@ class PluginViewController extends \MelisCore\Controller\PluginViewController
      list). The classic BO never hit this: its preload fires at shell load, long before any tool.
      Inlining removes the race entirely; the async call stays as a fallback if inlining failed. */
 {$tinyMceConfigsJs}
+{$dataTableLanguageJs}
   </script>
 <div id="content">
   <div class="tab-content" id="melis-id-body-content-load">
@@ -1021,10 +1037,35 @@ class PluginViewController extends \MelisCore\Controller\PluginViewController
     var _rt; function scheduleReport(){ try { clearTimeout(_rt); } catch(e) {} _rt = setTimeout(report, 60); }
     try { new MutationObserver(scheduleReport).observe(bar, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] }); } catch(e) {}
     report();
+    /* Open ONE record (host deep link /[section]/[tool]/<id>, Mantis #0011237): a tool's own hook
+       window.melisReactOpenRecord[melisKey](id), else the tool-creator edit tab (PHP gives its
+       target), else the edit button of that row in the list once the DataTable has drawn it. */
+    var openConf = {$openRecordJs};
+    function openRecord(id){
+      try {
+        var hooks = window.melisReactOpenRecord;
+        if (hooks && typeof hooks[melisKey] === 'function') { hooks[melisKey](id); return; }
+        if (openConf && window.melisHelper && melisHelper.tabOpen) {
+          melisHelper.tabOpen((openConf.title || '') + ' / ' + id, 'fa fa-puzzle-piece', id + '_id_' + openConf.target,
+                              openConf.target, { id: id }, openConf.parent);
+          return;
+        }
+      } catch(err) {}
+      var tries = 0;
+      (function clickRow(){
+        var row = null, rows = document.querySelectorAll('tr[id]'), i;
+        for (i = 0; i < rows.length; i++) { if (rows[i].getAttribute('id') === id) { row = rows[i]; break; } }
+        var btn = row && row.querySelector('[class*="btnEdit"], [class*="EditBtn"], [class*="edit-btn"], .fa-pencil');
+        if (btn) { (btn.closest('button, a') || btn).click(); return; }
+        if (++tries < 25) setTimeout(clickRow, 200);
+      })();
+    }
     window.addEventListener('message', function(e){
       var d = e.data || {};
       if (!d.__melisToolTabCmd || d.melisKey !== melisKey || !d.id) return;
-      if (d.cmd === 'activate') {
+      if (d.cmd === 'open') {
+        openRecord(String(d.id));
+      } else if (d.cmd === 'activate') {
         try { if (window.melisHelper && melisHelper.tabSwitch) melisHelper.tabSwitch(d.id);
           else { var t = bar.querySelector("a.tab-element[data-id='" + d.id + "']"); if (t) t.click(); } } catch(err) {}
       } else if (d.cmd === 'close') {
@@ -4009,6 +4050,50 @@ HTML;
                  . "  }";
         } catch (\Throwable) {
             return $fallback;
+        }
+    }
+
+    /**
+     * Inline JS that fills melisDataTable.tableLanguage synchronously.
+     *
+     * melisDataTable.js fetches the DataTables texts with an ASYNC $.get at load. In this standalone
+     * page the tool's table is initialised in the same parse, before the answer lands, so it was built
+     * with `language: undefined` → DataTables' English defaults ("entries per page", "Search:"…) until
+     * the list was refreshed (Mantis #0011235). Same source as the classic back-office:
+     * LanguageController::getDataTableTranslationsAction. On any failure the async fetch still runs.
+     */
+    private function dataTableTranslationsScript(): string
+    {
+        try {
+            $controller = $this->getEvent()->getApplication()->getServiceManager()
+                ->get('ControllerManager')->get('MelisCore\Controller\Language');
+            $controller->setEvent($this->getEvent());
+
+            $result = $controller->getDataTableTranslationsAction();
+            $trans  = $result instanceof JsonModel ? $result->getVariables() : null;
+            if ($trans instanceof \Traversable) {
+                $trans = iterator_to_array($trans);
+            }
+            if (!is_array($trans) || $trans === []) {
+                return '';
+            }
+
+            $json = json_encode(
+                $trans,
+                JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+            );
+            if ($json === false) {
+                return '';
+            }
+
+            return "  try {\n"
+                 . "    var melisReactDtLanguage = {$json};\n"
+                 . "    if (window.melisDataTable && melisDataTable.tableLanguage) {\n"
+                 . "      for (var k in melisReactDtLanguage) melisDataTable.tableLanguage[k] = melisReactDtLanguage[k];\n"
+                 . "    }\n"
+                 . "  } catch(e) {}";
+        } catch (\Throwable) {
+            return '';
         }
     }
 
